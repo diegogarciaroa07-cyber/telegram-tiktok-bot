@@ -13,23 +13,21 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
-import zipfile
 from http.cookiejar import MozillaCookieJar
 
-import instaloader
 import requests
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 from curl_cffi import requests as cffi_requests
-from flask import Flask, after_this_request, request, send_file, url_for
+from flask import Flask, request, send_file, url_for
 
 TOKEN = os.getenv("BOT_TOKEN")
 TIKTOK_IID = os.getenv("TIKTOK_IID")
 TIKTOK_COOKIEFILE = "cookies.txt"
-INSTAGRAM_COOKIEFILE = "instagram_cookies.txt"
 
 TIKTOK_PLAYER_API = "https://www.tiktok.com/player/api/v1/items"
 BROWSER_UA = (
@@ -880,196 +878,84 @@ def _tiktok_caption(ruta):
 
 # ========================= INSTAGRAM =========================
 
-def leer_cookies_instagram():
-    if not os.path.exists(INSTAGRAM_COOKIEFILE):
-        raise RuntimeError("Falta instagram_cookies.txt en Render")
-
-    jar = MozillaCookieJar(INSTAGRAM_COOKIEFILE)
-    try:
-        jar.load(ignore_discard=True, ignore_expires=True)
-    except Exception as e:
-        raise RuntimeError("instagram_cookies.txt debe estar en formato Netscape") from e
-
-    cookies = {c.name: c.value for c in jar}
-    if not cookies.get("sessionid"):
-        raise RuntimeError("Las cookies de Instagram no contienen sessionid")
-    return cookies
+class EnlaceReelNoValido(ValueError):
+    pass
 
 
-def crear_instaloader():
-    cookies = leer_cookies_instagram()
-    loader = instaloader.Instaloader(
-        download_pictures=False,
-        download_videos=False,
-        download_video_thumbnails=False,
-        download_geotags=False,
-        download_comments=False,
-        save_metadata=False,
-        compress_json=False,
-        quiet=True,
-        iphone_support=True,
-        max_connection_attempts=2,
-        request_timeout=45.0,
-    )
-    loader.context.load_session("cookie_session", cookies)
-    if cookies.get("ds_user_id"):
-        loader.context.user_id = cookies["ds_user_id"]
+def resolver_reel_instagram(url):
+    hosts = {"instagram.com", "www.instagram.com", "m.instagram.com",
+             "instagr.am", "www.instagr.am"}
+    for _ in range(5):
+        try:
+            enlace = urlsplit(url)
+            valido = (enlace.scheme == "https" and enlace.hostname in hosts
+                      and enlace.username is None and enlace.password is None
+                      and enlace.port in (None, 443)
+                      and not any(c.isspace() for c in url))
+        except ValueError:
+            valido = False
+        if not valido:
+            break
 
-    print("Instagram: sesión cargada", flush=True)
-    return loader, cookies
+        reel = re.fullmatch(r"/reels?/([A-Za-z0-9_-]{5,30})/?", enlace.path)
+        if reel:
+            return f"https://www.instagram.com/reel/{reel[1]}/"
 
-
-def descargar_directo(url, destino, cookies):
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-            "Version/18.0 Mobile/15E148 Safari/604.1"
-        ),
-        "Referer": "https://www.instagram.com/",
-        "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
-    }
-    with requests.get(url, headers=headers, cookies=cookies, stream=True, timeout=90) as r:
-        r.raise_for_status()
-        with open(destino, "wb") as f:
-            for bloque in r.iter_content(chunk_size=1024 * 1024):
-                if bloque:
-                    f.write(bloque)
-
-    if not os.path.exists(destino) or os.path.getsize(destino) == 0:
-        raise RuntimeError("Instagram devolvió un archivo vacío")
-    return destino
-
-
-def resolver_url_instagram(url):
-    url = str(url or "").strip()
-    lower = url.lower()
-
-    if _es_historia_instagram(url):
-        return url
-
-    if any(x in lower for x in (
-        "instagram.com/reel/",
-        "instagram.com/reels/",
-        "instagram.com/p/",
-        "instagram.com/tv/",
-        "instagr.am/reel/",
-        "instagr.am/p/",
-    )):
-        return url
-
-    try:
-        r = cffi_requests.get(
-            url,
-            headers={"User-Agent": BROWSER_UA},
-            impersonate="chrome",
-            allow_redirects=True,
-            timeout=20,
+        if not re.fullmatch(r"/share/(?:reels?/)?[A-Za-z0-9_-]+/?", enlace.path):
+            break
+        url_limpia = f"https://{enlace.hostname}{enlace.path}"
+        respuesta = cffi_requests.get(
+            url_limpia, impersonate="chrome", allow_redirects=False, timeout=10,
         )
-        final_url = r.url or url
-        print(f"Instagram: link resuelto a {final_url}", flush=True)
-        return final_url
-    except Exception as e:
-        print(f"Instagram: no se pudo resolver el link compartido: {e}", flush=True)
-        return url
+        respuesta.raise_for_status()
+        destino = respuesta.headers.get("Location")
+        if not (300 <= respuesta.status_code < 400 and destino):
+            break
+        url = urljoin(url_limpia, destino)
 
-
-def shortcode_instagram(url):
-    m = re.search(r"(?:instagram\.com|instagr\.am)/(?:p|reel|reels|tv)/([^/?#]+)", url, re.I)
-    return m.group(1) if m else None
-
-
-def guardar_media(url, video, indice, directorio, cookies):
-    ext = ".mp4" if video else ".jpg"
-    tipo = "video" if video else "foto"
-    ruta = os.path.join(directorio, f"instagram_{indice:02d}{ext}")
-    descargar_directo(url, ruta, cookies)
-    return {"ruta": ruta, "tipo": tipo}
+    raise EnlaceReelNoValido("De Instagram solo se admiten enlaces a Reels.")
 
 
 def descargar_instagram(url, directorio):
-    if _es_historia_instagram(url):
-        raise RuntimeError("Historias de Instagram desactivadas temporalmente")
-
-    url_resuelta = resolver_url_instagram(url)
-    if _es_historia_instagram(url_resuelta):
-        raise RuntimeError("Historias de Instagram desactivadas temporalmente")
-
+    reel = resolver_reel_instagram(url)
     os.makedirs(directorio, exist_ok=True)
-    loader = None
-    try:
-        loader, cookies = crear_instaloader()
+    origen = os.path.join(directorio, "origen.mp4")
+    archivo = os.path.join(directorio, "instagram.mp4")
+    ffmpeg = _tiktok_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg no está disponible para preparar el Reel.")
+    opciones = {
+        "allowed_extractors": ["Instagram"],
+        "format": "b[ext=mp4]/bv[ext=mp4]+ba[ext=m4a]/bv[ext=mp4]",
+        "outtmpl": origen,
+        "merge_output_format": "mp4",
+        "impersonate": ImpersonateTarget.from_str("chrome"),
+        "noplaylist": True,
+        "quiet": True,
+        "noprogress": True,
+        "socket_timeout": 12,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
+        "ffmpeg_location": ffmpeg,
+    }
+    with yt_dlp.YoutubeDL(opciones) as ydl:
+        info = ydl.extract_info(reel, download=False)
+        if info.get("_type") in ("playlist", "multi_video") or info.get("id") != reel.split("/")[-2]:
+            raise EnlaceReelNoValido("El enlace no corresponde a un Reel individual.")
+        ydl.process_info(info)
 
-        shortcode = shortcode_instagram(url_resuelta)
-        if not shortcode:
-            raise RuntimeError("No pude identificar la publicación")
-
-        print(f"Instagram: cargando {shortcode}", flush=True)
-        post = instaloader.Post.from_shortcode(loader.context, shortcode)
-        archivos = []
-
-        if post.typename == "GraphSidecar":
-            nodos = list(post.get_sidecar_nodes())
-            if not nodos:
-                raise RuntimeError("Instagram devolvió un carrusel vacío")
-
-            for i, nodo in enumerate(nodos, start=1):
-                if nodo.is_video:
-                    if not nodo.video_url:
-                        raise RuntimeError(f"No pude obtener el video {i}")
-                    archivos.append(
-                        guardar_media(nodo.video_url, True, i, directorio, cookies)
-                    )
-                else:
-                    if not nodo.display_url:
-                        raise RuntimeError(f"No pude obtener la foto {i}")
-                    archivos.append(
-                        guardar_media(nodo.display_url, False, i, directorio, cookies)
-                    )
-
-        elif post.is_video:
-            media_url = post.video_url
-            if not media_url:
-                raise RuntimeError("Instagram no devolvió el video")
-            archivos.append(guardar_media(media_url, True, 1, directorio, cookies))
-
-        else:
-            media_url = post.url
-            if not media_url:
-                raise RuntimeError("Instagram no devolvió la foto")
-            archivos.append(guardar_media(media_url, False, 1, directorio, cookies))
-
-        if not archivos:
-            raise RuntimeError("Instagram no devolvió archivos")
-
-        print(f"Instagram: {len(archivos)} archivo(s) descargado(s)", flush=True)
-        return archivos
-
-    finally:
-        if loader is not None:
-            try:
-                loader.close()
-            except Exception:
-                pass
-
-
-def crear_zip(archivos, directorio):
-    ruta = os.path.join(directorio, "instagram_media.zip")
-    with zipfile.ZipFile(ruta, "w", compression=zipfile.ZIP_STORED) as z:
-        for item in archivos:
-            z.write(item["ruta"], arcname=os.path.basename(item["ruta"]))
-    return ruta
-
-
-def mimetype(ruta):
-    ext = os.path.splitext(ruta)[1].lower()
-    if ext == ".mp4":
-        return "video/mp4"
-    if ext in (".jpg", ".jpeg"):
-        return "image/jpeg"
-    if ext == ".zip":
-        return "application/zip"
-    return "application/octet-stream"
+    if not _es_mp4_valido(origen):
+        raise RuntimeError("Instagram no devolvió un archivo MP4 válido.")
+    # Algunos Reels vienen fragmentados. Empaquetar las pistas en un MP4
+    # convencional para que Telegram y Fotos puedan abrirlo sin recodificar.
+    subprocess.run([
+        ffmpeg, "-nostdin", "-v", "error", "-i", origen,
+        "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+        "-movflags", "+faststart", archivo,
+    ], check=True, capture_output=True, timeout=45)
+    os.remove(origen)
+    return archivo
 
 
 class TrabajosTikTok:
@@ -1331,64 +1217,43 @@ def download_media():
 
     directorio = f"ig_{uuid.uuid4().hex}"
     try:
-        archivos = descargar_instagram(url, directorio)
-
-        @after_this_request
-        def borrar_instagram(response):
-            limpiar_directorio(directorio)
-            return response
-
-        if len(archivos) == 1:
-            item = archivos[0]
-            nombre = "instagram.mp4" if item["tipo"] == "video" else "instagram.jpg"
-            response = send_file(
-                item["ruta"],
-                as_attachment=True,
-                download_name=nombre,
-                mimetype=mimetype(item["ruta"]),
-            )
-            response.headers["X-Media-Count"] = "1"
-            response.headers["X-Media-Type"] = item["tipo"]
-            return response
-
-        ruta_zip = crear_zip(archivos, directorio)
+        archivo = descargar_instagram(url, directorio)
         response = send_file(
-            ruta_zip,
+            archivo,
             as_attachment=True,
-            download_name="instagram_media.zip",
-            mimetype="application/zip",
+            download_name="instagram.mp4",
+            mimetype="video/mp4",
         )
-        response.headers["X-Media-Count"] = str(len(archivos))
-        response.headers["X-Media-Type"] = "carousel"
+        response.headers["X-Media-Count"] = "1"
+        response.headers["X-Media-Type"] = "video"
+        response.direct_passthrough = False
+        response.call_on_close(lambda: limpiar_directorio(directorio))
         return response
-
-    except Exception as e:
-        print(f"Error /download Instagram: {e}", flush=True)
+    except EnlaceReelNoValido as e:
         limpiar_directorio(directorio)
-        return {"error": str(e)}, 500
+        return {"error": str(e)}, 400
+    except Exception as e:
+        print(f"Error /download Instagram: {type(e).__name__}", flush=True)
+        limpiar_directorio(directorio)
+        return {"error": "No pude descargar ese Reel. Prueba con un Reel público."}, 502
 
 
 # ========================= TELEGRAM =========================
 
-async def enviar_instagram(update, archivos):
-    total = len(archivos)
-    for i, item in enumerate(archivos, start=1):
-        caption = f"Instagram {i}/{total}" if total > 1 else "Instagram descargado"
-        try:
-            if item["tipo"] == "foto":
-                with open(item["ruta"], "rb") as f:
-                    await update.message.reply_photo(photo=f, caption=caption)
-            else:
-                with open(item["ruta"], "rb") as f:
-                    await update.message.reply_video(
-                        video=f,
-                        caption=caption,
-                        supports_streaming=True,
-                    )
-        except Exception as e:
-            print(f"Telegram no pudo enviar como {item['tipo']}: {e}", flush=True)
-            with open(item["ruta"], "rb") as f:
-                await update.message.reply_document(document=f, caption=caption)
+async def enviar_instagram(update, archivo):
+    caption = "Reel de Instagram descargado"
+    try:
+        with open(archivo, "rb") as f:
+            await update.message.reply_video(
+                video=f, caption=caption, supports_streaming=True,
+                read_timeout=120, write_timeout=180,
+            )
+    except Exception:
+        with open(archivo, "rb") as f:
+            await update.message.reply_document(
+                document=f, caption=caption, filename="instagram.mp4",
+                read_timeout=120, write_timeout=180,
+            )
 
 
 async def procesar_enlace(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1450,13 +1315,19 @@ async def procesar_enlace(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         directorio = f"ig_{uuid.uuid4().hex}"
         try:
-            archivos = await asyncio.to_thread(descargar_instagram, url, directorio)
-            await enviar_instagram(update, archivos)
-            await esperando.delete()
+            archivo = await asyncio.to_thread(descargar_instagram, url, directorio)
+            await enviar_instagram(update, archivo)
         except Exception as e:
-            print(f"Error Telegram Instagram: {e}", flush=True)
+            print(f"Error Telegram Instagram: {type(e).__name__}", flush=True)
+            mensaje = (str(e) if isinstance(e, EnlaceReelNoValido)
+                       else "No pude entregar ese Reel. Prueba con un Reel público.")
             try:
-                await esperando.edit_text("No pude descargar ese contenido de Instagram.")
+                await esperando.edit_text(mensaje)
+            except Exception:
+                pass
+        else:
+            try:
+                await esperando.delete()
             except Exception:
                 pass
         finally:
