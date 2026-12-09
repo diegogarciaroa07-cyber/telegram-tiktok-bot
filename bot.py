@@ -38,9 +38,10 @@ BROWSER_UA = (
 )
 
 app_web = Flask(__name__)
-app_web.register_blueprint(fotos_tiktok)
 cola_descargas = asyncio.Lock()
 cola_tiktok = threading.Lock()
+app_web.config["TIKTOK_PHOTOS_VIDEO_LOCK"] = cola_tiktok
+app_web.register_blueprint(fotos_tiktok)
 
 
 @app_web.route("/")

@@ -16,13 +16,18 @@ def test_entrega_hasta_seis_archivos_completos_y_ordenados(cantidad, monkeypatch
     visitados = []
 
     def obtener(url, **_):
+        assert not bot.cola_tiktok.locked()
         visitados.append(url)
         foto = muestras[url]
         return SimpleNamespace(status_code=200, headers={"Content-Length": str(len(foto))},
                                raise_for_status=lambda: None, close=lambda: None,
                                iter_content=lambda **_: iter([foto[:4], foto[4:]]))
 
-    monkeypatch.setattr(fotos, "_fotos_de_ssstik", lambda *_: enlaces)
+    def listar(*_):
+        assert bot.cola_tiktok.locked()
+        return enlaces
+
+    monkeypatch.setattr(fotos, "_fotos_de_ssstik", listar)
     monkeypatch.setattr(fotos.requests.Session, "get", lambda self, url, **kw: obtener(url, **kw))
     monkeypatch.setattr(fotos, "_trabajos", {})
 

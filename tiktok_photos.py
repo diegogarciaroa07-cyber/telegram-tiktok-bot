@@ -1,7 +1,7 @@
 """Descarga de carruseles públicos, con una cola aparte del descargador de video."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -13,7 +13,7 @@ from uuid import uuid4
 from zipfile import ZIP_STORED, ZipFile
 
 from curl_cffi import requests
-from flask import Blueprint, jsonify, request, send_file, url_for
+from flask import Blueprint, current_app, jsonify, request, send_file, url_for
 
 
 fotos_tiktok = Blueprint("fotos_tiktok", __name__)
@@ -145,10 +145,12 @@ def _agregar_foto(zip_fotos, indice, url, session):
             raise FotosNoDisponibles("Una imagen del carrusel llegó incompleta.")
 
 
-def descargar_carrusel(url, destino):
+def descargar_carrusel(url, destino, bloqueo_video=None):
     with requests.Session(impersonate="chrome") as session:
         url = _resolver_carrusel(url, session)
-        enlaces = _fotos_de_ssstik(url, session)
+        # El video mantiene su prioridad si ya está consultando sus fuentes.
+        with bloqueo_video if bloqueo_video is not None else nullcontext():
+            enlaces = _fotos_de_ssstik(url, session)
         with ZipFile(destino, "w", compression=ZIP_STORED) as zip_fotos:
             for indice, enlace in enumerate(enlaces[:LIMITE_FOTOS], start=1):
                 _agregar_foto(zip_fotos, indice, enlace, session)
@@ -172,7 +174,7 @@ def _preparar(trabajo):
     with _lock:
         trabajo["status"] = "processing"
     try:
-        metadata = descargar_carrusel(trabajo["url"], trabajo["path"])
+        metadata = descargar_carrusel(trabajo["url"], trabajo["path"], trabajo["bloqueo_video"])
         resultado = {"status": "ready", **metadata}
     except Exception as e:
         trabajo["path"].unlink(missing_ok=True)
@@ -230,7 +232,8 @@ def crear_fotos():
         temp = TemporaryDirectory(prefix="tiktok_fotos_")
         trabajo = {"url": url, "status": "queued", "temp": temp,
                    "path": Path(temp.name) / "tiktok-fotos.zip",
-                   "expires": float("inf"), "readers": 0}
+                   "expires": float("inf"), "readers": 0,
+                   "bloqueo_video": current_app.config.get("TIKTOK_PHOTOS_VIDEO_LOCK")}
         _trabajos[job_id] = trabajo
         _executor.submit(_preparar, trabajo)
         return jsonify(_foto_respuesta(job_id, trabajo)), 202
